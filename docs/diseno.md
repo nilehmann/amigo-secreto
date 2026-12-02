@@ -27,7 +27,7 @@ técnicamente puede descifrarlo. Es una decisión, no un descuido: a cambio, el 
 inmediato sin esperar a nadie y los links no dependen de que cada persona genere nada.
 
 **Un sorteo nuevo reinicia todo.** Claves, links, listas de deseos y marcas de «abierto» vuelven a
-cero. Se conservan el código de la sala, los nombres y las exclusiones.
+cero. Se conservan el código de la sala, los nombres, las exclusiones y el modo del sorteo.
 
 ## Stack
 
@@ -116,6 +116,8 @@ interface Admin {
   personas: Persona[];
   /** Pares de índices de `personas` que no pueden tocarse entre sí, en ninguna dirección. */
   exclusiones: [number, number][];
+  /** true: el sorteo es un solo ciclo que pasa por todos. false: puede haber ciclos aparte. */
+  cicloUnico: boolean;
   /** null mientras no se sortea. */
   sorteo: Sorteo | null;
 }
@@ -193,6 +195,29 @@ Es una permutación de las personas donde nadie se regala a sí mismo y ningún 
 Se busca probando permutaciones al azar hasta encontrar una válida. Si no aparece después de
 10.000 intentos, la app dice que las exclusiones no tienen solución.
 
+### Ciclo único o ciclos aparte
+
+Al crear la sala el organizador elige entre dos modos, y lo puede cambiar mientras no sortee:
+
+- **Un solo ciclo** (A→B→C→…→A). Todos quedan en una misma cadena y no se forman subgrupos que
+  se regalan entre ellos. Con tres personas o más, nadie le regala a quien le regala a él.
+- **Da lo mismo.** Se aceptan ciclos aparte: por ejemplo A→B→A y C→D→E→C.
+
+El modo se guarda en `Admin.cicloUnico` y se conserva al sortear de nuevo, igual que las
+exclusiones. Por defecto es **Da lo mismo**.
+
+Cómo se busca en cada modo:
+
+- **Da lo mismo:** permutación al azar; se descarta si alguien se regala a sí mismo o toca a un
+  par excluido.
+- **Un solo ciclo:** se baraja el orden de las personas y cada una le regala a la siguiente (la
+  última a la primera). Así toda permutación probada ya es un ciclo único y nadie se regala a sí
+  mismo; solo se descarta si toca a un par excluido. No sirve generar permutaciones al azar y
+  filtrar las de un ciclo: solo 1 de cada `n` lo es.
+
+Con exclusiones, un solo ciclo puede no tener solución aunque con ciclos aparte sí la haya. En
+ese caso el mensaje lo dice y sugiere cambiar a **Da lo mismo** o quitar exclusiones.
+
 Sortear:
 
 1. Genera `R`, un `id` de sorteo y una semilla por persona.
@@ -223,10 +248,11 @@ link es de un sorteo anterior. Pídele el nuevo al organizador».
 
 ### Organizador
 
-1. **Crear:** nombre, presupuesto y fecha opcionales. La app genera el código y `A`, publica
+1. **Crear:** nombre, presupuesto y fecha opcionales, y el modo del sorteo: **Un solo ciclo** o
+   **Da lo mismo** (ver «Ciclo único o ciclos aparte»). La app genera el código y `A`, publica
    `admin` y muestra el link de administración con una advertencia: **es la única forma de volver
    a esta sala**. Botones para mandárselo a uno mismo por WhatsApp y para copiarlo.
-2. **Personas:** agregar y quitar nombres, marcar exclusiones.
+2. **Personas:** agregar y quitar nombres, marcar exclusiones y cambiar el modo del sorteo.
 3. **Sortear** (o **Sortear de nuevo**).
 4. **Invitar:** una fila por persona con su estado y tres acciones.
 
@@ -283,5 +309,4 @@ organizador nunca muestra quién le regala a quién.
 
 ## Pendiente
 
-- Si el sorteo debe ser un solo ciclo (A→B→…→A) para que no se formen subgrupos.
 - Qué se muestra si la persona a la que le regalas todavía no escribe su lista.
