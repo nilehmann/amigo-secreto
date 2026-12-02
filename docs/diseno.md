@@ -1,7 +1,8 @@
 # Amigo secreto: diseño
 
-Un organizador arma la sala, sortea y le manda a cada persona su link por WhatsApp. Cada persona
-abre su link, ve a quién le regala, lee la lista de deseos de esa persona y escribe la suya.
+Un organizador arma la sala con el sorteo ya hecho y le manda a cada persona su link por
+WhatsApp. Cada persona abre su link, ve a quién le regala, lee la lista de deseos de esa persona y
+escribe la suya.
 
 No hay backend. El sitio es estático (GitHub Pages) y el estado compartido vive en un relay de
 Nostr, cifrado.
@@ -26,8 +27,14 @@ relay. Si el relay pierde datos o no responde, cada persona sigue sabiendo a qui
 técnicamente puede descifrarlo. Es una decisión, no un descuido: a cambio, el sorteo se hace de
 inmediato sin esperar a nadie y los links no dependen de que cada persona genere nada.
 
-**Un sorteo nuevo reinicia todo.** Claves, links, listas de deseos y marcas de «abierto» vuelven a
-cero. Se conservan el código de la sala, los nombres, las exclusiones y el modo del sorteo.
+**La sala y el sorteo nacen juntos.** Crear una sala es sortear: en ese momento se generan las
+claves, la asignación y los links, y todo se sube al relay de una vez. Después, lo único que
+cambia en el estado del organizador son las marcas de «Enviado». Nunca existe una sala sin
+sorteo.
+
+**Sortear de nuevo es crear una sala nueva.** La sala anterior se cierra y queda apuntando a la
+nueva. Se copian los nombres, las exclusiones y el modo del sorteo; todo lo demás (código, claves,
+links, listas de deseos y marcas de «abierto») empieza de cero.
 
 ## Stack
 
@@ -38,15 +45,15 @@ cero. Se conservan el código de la sala, los nombres, las exclusiones y el modo
 
 ## Claves
 
-Todas las genera el organizador al crear la sala y al sortear.
+Todas las genera el organizador al crear la sala, que es el mismo momento en que se sortea.
 
 | Clave | Cómo se obtiene | Quién la tiene | Para qué |
 |---|---|---|---|
 | `A` | 32 bytes aleatorios al crear la sala | organizador | todo lo del organizador sale de acá |
 | `org_sk` | `HKDF(A, "amigo-secreto/firma")` | organizador | firma `sala` y `admin` |
 | `org_enc` | `HKDF(A, "amigo-secreto/admin")` | organizador | cifra `admin` |
-| `R` | 32 bytes aleatorios al sortear | todos los participantes | cifra `sala` |
-| `seed_i` | 32 bytes aleatorios al sortear, uno por persona | persona `i` y organizador | de acá salen las tres siguientes |
+| `R` | 32 bytes aleatorios al crear la sala | todos los participantes | cifra `sala` |
+| `seed_i` | 32 bytes aleatorios al crear la sala, uno por persona | persona `i` y organizador | de acá salen las tres siguientes |
 | `sk_i` | `HKDF(seed_i, "amigo-secreto/firma")` | persona `i` y organizador | firma `deseos` y `abierto` de `i` |
 | `K_i` | `HKDF(seed_i, "amigo-secreto/abierto")` | persona `i` y organizador | cifra `abierto` de `i` |
 | `W_i` | `HKDF(seed_i, "amigo-secreto/deseos")` | persona `i`, quien le regala y organizador | cifra `deseos` de `i` |
@@ -67,14 +74,12 @@ El código de sala son 10 caracteres aleatorios en base32. No se dicta, así que
 sea corto; sirve para nombrar los eventos en el relay.
 
 ```
-Participante:  …/amigo-secreto/#p.{código}.{org_pk}.{R}.{sorteo}.{seed_i}.{asignación}
+Participante:  …/amigo-secreto/#p.{código}.{org_pk}.{R}.{seed_i}.{asignación}
 Organizador:   …/amigo-secreto/#a.{código}.{A}
 ```
 
 - `org_pk` es la clave pública del organizador. El participante solo acepta `sala` firmada por
   ella: en el relay cualquiera puede publicar un evento con la misma etiqueta `d`.
-- `sorteo` es un identificador aleatorio del sorteo. `sala` publica el vigente; si no coincide, el
-  link es de un sorteo anterior.
 - `asignación` es `base64url` de `{ nombre, pk, W }` de la persona a la que le regala: su nombre,
   su clave pública (para buscar su lista) y su `W`. No va cifrada: estaría cifrada con una clave
   que viaja en el mismo link, y eso no protege nada. El link entero es el secreto.
@@ -104,8 +109,9 @@ interface Sala {
   nombre: string;          // «Navidad familia»
   presupuesto?: string;    // texto libre: «$20.000»
   fecha?: string;          // ISO 8601, solo fecha
-  sorteo: string;          // el identificador del sorteo vigente
   participantes: string[]; // nombres, en orden
+  /** true cuando la sala se reemplazó por un sorteo nuevo. */
+  cerrada?: boolean;
 }
 
 /** El estado completo. Solo lo lee el organizador. */
@@ -118,23 +124,19 @@ interface Admin {
   exclusiones: [number, number][];
   /** true: el sorteo es un solo ciclo que pasa por todos. false: puede haber ciclos aparte. */
   cicloUnico: boolean;
-  /** null mientras no se sortea. */
-  sorteo: Sorteo | null;
-}
-
-interface Persona {
-  nombre: string;
-}
-
-interface Sorteo {
-  id: string;
   R: string;
   /** Una por persona, en el orden de `personas`. */
   seeds: string[];
   /** `regalaA[i]` es el índice de la persona a la que le regala `i`. */
   regalaA: number[];
-  /** Índices a los que el organizador ya les tocó «Enviar». */
+  /** Índices a los que el organizador ya les tocó «Enviar». Lo único que cambia después de crear. */
   enviados: number[];
+  /** Fragmento del link de administración de la sala que reemplazó a esta, si la hay. */
+  reemplazadaPor?: string;
+}
+
+interface Persona {
+  nombre: string;
 }
 
 interface Deseo {
@@ -145,8 +147,14 @@ interface Deseo {
 }
 ```
 
-`Admin` guarda las semillas, así que cualquier link se puede regenerar desde el link de
-administración. `pk` y `W` de cada persona se derivan de su semilla y no se guardan.
+`Admin` guarda todo lo necesario para armar los links: `R`, las semillas y la asignación. Cada
+vez que el organizador abre la app, descarga `admin` y vuelve a armar los links de todos. `pk` y
+`W` de cada persona se derivan de su semilla y no se guardan.
+
+`admin` se escribe completo al crear la sala. Después solo se reescribe para agregar a alguien a
+`enviados` o para cerrar la sala, y siempre leyendo antes la versión actual, igual que la lista de
+deseos. Si dos dispositivos del organizador se pisan, lo peor que puede pasar es perder una marca
+de «Enviado»: las semillas y la asignación son las mismas en todas las versiones.
 
 ## Escribir un evento
 
@@ -197,14 +205,14 @@ Se busca probando permutaciones al azar hasta encontrar una válida. Si no apare
 
 ### Ciclo único o ciclos aparte
 
-Al crear la sala el organizador elige entre dos modos, y lo puede cambiar mientras no sortee:
+Al crear la sala el organizador elige entre dos modos:
 
 - **Un solo ciclo** (A→B→C→…→A). Todos quedan en una misma cadena y no se forman subgrupos que
   se regalan entre ellos. Con tres personas o más, nadie le regala a quien le regala a él.
 - **Da lo mismo.** Se aceptan ciclos aparte: por ejemplo A→B→A y C→D→E→C.
 
-El modo se guarda en `Admin.cicloUnico` y se conserva al sortear de nuevo, igual que las
-exclusiones. Por defecto es **Da lo mismo**.
+El modo se guarda en `Admin.cicloUnico` y se copia a la sala nueva al sortear de nuevo, igual
+que las exclusiones. Por defecto es **Da lo mismo**.
 
 Cómo se busca en cada modo:
 
@@ -218,27 +226,41 @@ Cómo se busca en cada modo:
 Con exclusiones, un solo ciclo puede no tener solución aunque con ciclos aparte sí la haya. En
 ese caso el mensaje lo dice y sugiere cambiar a **Da lo mismo** o quitar exclusiones.
 
-Sortear:
+### Crear la sala
 
-1. Genera `R`, un `id` de sorteo y una semilla por persona.
-2. Elige la permutación.
+Todo pasa al tocar **Crear y sortear**:
+
+1. Elige la permutación. Si no hay solución, se muestra el error y no se publica nada.
+2. Genera el código, `A`, `R` y una semilla por persona.
 3. Publica `admin` y espera `OK`.
 4. Publica `sala` y espera `OK`.
 
-`admin` va primero: si se publica `sala` y falla `admin`, el sorteo vigente quedaría sin semillas
-guardadas y nadie podría regenerar los links.
+`admin` va primero: si se publica `sala` y falla `admin`, la sala existiría sin semillas guardadas
+y nadie podría armar los links. Si falla `sala`, la pantalla ofrece **Reintentar** y los botones
+para enviar links quedan bloqueados hasta que `sala` reciba su `OK`. Un participante que abre su
+link y no encuentra `sala` ve «La sala todavía no está lista. Intenta de nuevo en un rato».
 
 ### Sortear de nuevo
 
-Hace falta, por ejemplo, si se suma alguien. Antes de hacerlo la app advierte: «Se borrarán las
-listas de deseos y tendrás que enviar links nuevos a todos».
+Hace falta, por ejemplo, si se suma alguien o cambia una exclusión: después de crear la sala no se
+pueden editar las personas. Antes de hacerlo la app advierte: «Se creará una sala nueva. Se
+borrarán las listas de deseos y tendrás que enviar links nuevos a todos».
 
-Un sorteo nuevo genera todo de nuevo: `R`, `id`, semillas, permutación y `enviados` vacío. Los
-eventos `deseos` y `abierto` del sorteo anterior siguen en el relay, pero firmados por claves que
-nadie vuelve a consultar.
+1. Abre el formulario de crear con los datos de la sala actual: nombre, presupuesto, fecha,
+   personas, exclusiones y modo. El organizador hace los cambios.
+2. **Crear y sortear** crea la sala nueva como arriba.
+3. Cierra la sala anterior: publica su `sala` con `cerrada: true` (cifrada con la `R` anterior,
+   para que los links viejos puedan leerla) y su `admin` con `reemplazadaPor`.
 
-Si alguien abre un link viejo, su `sorteo` no coincide con el de `sala`, y la app muestra «Este
-link es de un sorteo anterior. Pídele el nuevo al organizador».
+Si el paso 3 falla, la pantalla ofrece **Reintentar**. Hasta que funcione, los links viejos siguen
+mostrando la asignación anterior sin aviso.
+
+Si alguien abre un link de una sala cerrada, la app muestra «Este amigo secreto se volvió a
+sortear. Pídele tu link nuevo al organizador». Si el organizador abre el link de administración de
+una sala cerrada, la app lo lleva a la sala nueva.
+
+Los eventos `deseos` y `abierto` de la sala anterior siguen en el relay, pero firmados por claves
+que nadie vuelve a consultar.
 
 ## Pantallas
 
@@ -248,13 +270,14 @@ link es de un sorteo anterior. Pídele el nuevo al organizador».
 
 ### Organizador
 
-1. **Crear:** nombre, presupuesto y fecha opcionales, y el modo del sorteo: **Un solo ciclo** o
-   **Da lo mismo** (ver «Ciclo único o ciclos aparte»). La app genera el código y `A`, publica
-   `admin` y muestra el link de administración con una advertencia: **es la única forma de volver
-   a esta sala**. Botones para mandárselo a uno mismo por WhatsApp y para copiarlo.
-2. **Personas:** agregar y quitar nombres, marcar exclusiones y cambiar el modo del sorteo.
-3. **Sortear** (o **Sortear de nuevo**).
-4. **Invitar:** una fila por persona con su estado y tres acciones.
+1. **Crear:** un solo formulario con nombre, presupuesto y fecha opcionales; las personas; las
+   exclusiones; y el modo del sorteo: **Un solo ciclo** o **Da lo mismo** (ver «Ciclo único o
+   ciclos aparte»). Nada de esto se guarda hasta tocar **Crear y sortear**: si se recarga la página
+   antes, se pierde.
+2. **Crear y sortear:** crea la sala (ver «Crear la sala») y muestra el link de administración con
+   una advertencia: **es la única forma de volver a esta sala**. Botones para mandárselo a uno
+   mismo por WhatsApp y para copiarlo.
+3. **Invitar:** una fila por persona con su estado y tres acciones. Abajo, **Sortear de nuevo**.
 
 | Estado | Condición |
 |---|---|
@@ -268,8 +291,8 @@ link es de un sorteo anterior. Pídele el nuevo al organizador».
 - **Compartir…** abre el menú del sistema con `navigator.share`.
 - **Copiar link.**
 
-Cualquiera de las tres agrega a la persona a `enviados` y publica `admin`. «Enviado» significa
-que se tocó el botón: WhatsApp no confirma el envío.
+Cualquiera de las tres agrega a la persona a `enviados` y publica `admin` (leyendo antes la
+versión actual). «Enviado» significa que se tocó el botón: WhatsApp no confirma el envío.
 
 El mensaje:
 
@@ -298,7 +321,12 @@ organizador nunca muestra quién le regala a quién.
 - **El relay no promete guardar los datos.** El sorteo no depende de él. Si se pierden las listas
   de deseos, se vuelven a escribir. Si se pierde `admin`, el organizador ya no puede regenerar
   links ni ver estados; los participantes siguen viendo su asignación.
-- **Si se pierde el link de administración, se pierde la sala** para el organizador.
+- **Si se pierde el link de administración, se pierde la sala** para el organizador. Al sortear de
+  nuevo hay un link de administración nuevo; el viejo sigue sirviendo mientras su `admin` tenga
+  `reemplazadaPor`.
+- **Lo que se escribe antes de crear la sala no se guarda.** Si se recarga la página en el
+  formulario, hay que escribir los nombres de nuevo.
+- **Dos dispositivos del organizador** pueden pisarse y perder una marca de «Enviado».
 - **Un solo relay es un solo punto de falla.** Si Damus no responde, se ve la asignación pero no
   las listas.
 - **Quien le regala a `i` tiene `W_i`** y podría leer la lista de `i`, que es la idea, pero no
